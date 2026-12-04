@@ -146,7 +146,7 @@ function Read-DialogueResult($run,$q,[switch]$Wait) {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     for ($i=0; ; $i++) {
         $profile=(Invoke-BridgeHttp $run GET "/api/session/$sid").data
-        Confirm-Profile $profile $sid $q.title -AfterSend
+        Confirm-Profile $profile $sid $q.title $run.target -AfterSend
         $pending=Read-Blocker $run $sid
         if ($pending) { return $pending }
         $sampleError=$null

@@ -1,0 +1,6 @@
+# Retired worker experiment and one-off staging files (local only).
+/sandbox/
+/stage/
+/tests/worker-mountinfo.test.mjs
+/tests/worker-network.test.mjs
+/tests/worker-seccomp.test.mjs

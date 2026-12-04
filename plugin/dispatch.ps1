@@ -14,15 +14,23 @@ try {
     $q = ConvertFrom-Json -AsHashtable -DateKind String -Depth 3 -InputObject ([Text.UTF8Encoding]::new($false,$true).GetString($buf,0,$n))
     Assert-Task $q
     if (Test-WireString $q.mode 'read') { $run.accepted=$true }
+    $run.target=Resolve-BridgeTarget $q
     Add-Type -LiteralPath (Join-Path $PSScriptRoot '../connection/ConnectionHost.cs')
-    $bridge = [WslOpenCodeConnection.Host]::new('Ubuntu-24_04',17861)
-    $bridge.RequireRunning([WslOpenCodeConnection.Host]::ListRunning()); $bridge.CheckListener()
-    $run.client = $bridge.OpenClient(); $run.timer = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(80))
+    try {
+        $bridge = [WslOpenCodeConnection.Host]::new($run.target.distroName,$run.target.port)
+        $bridge.RequireRunning([WslOpenCodeConnection.Host]::ListRunning()); $bridge.CheckListener()
+        $run.client = $bridge.OpenClient()
+    } catch {
+        if ($run.target.id) {
+            if ($_.Exception.GetBaseException().Message -cin @('NotEnrolled','InvalidCredential','CredentialUnavailable')) { throw 'ProjectCredentialUnavailable' }
+            throw 'ProjectOffline'
+        }
+        throw
+    }
+    $run.timer = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(80))
     $result = Invoke-Dialogue $run $q
 } catch {
-    $status=Get-WireFailure $_.Exception
-    if ($run.accepted -and $status -in @('Timeout','TransportError')) { $status='AcceptedUnconfirmed' }
-    if ($run.promptAttempted -and !$run.accepted -and $status -cne 'PromptRejected') { $status='DispatchUnconfirmed' }
+    $status=Get-DispatchFailure $run $_.Exception
     $result=@{status=$status}
     if ($run.attempted -or $run.accepted) { $result.remoteSessionID='ses_'+$q.key }
 } finally {

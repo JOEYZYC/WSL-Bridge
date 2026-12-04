@@ -1,10 +1,13 @@
 import {createHash} from 'node:crypto'
-import {watcher, original} from './watch.mjs'
+import {watcher, original, projectReadStops} from './watch.mjs'
+import {defaultTarget, projectID, projectTarget, sameTarget} from './projects.mjs'
 
 const ROLE = 'wsl-remote', ROOT = 'orchestrator'
 const statuses = ['Succeeded','PendingQuestion','PendingPermission','PendingQuestionAndPermission','Denied','Aborted','Timeout','TransportError','InvalidInput','VersionMismatch','ProfileMismatch','ExistingTurn','InvalidReceipt','UnexpectedTranscript','TurnFailed','NoBoundedText']
-statuses.push('Submitted','Running','AcceptedUnconfirmed','DispatchUnconfirmed','ScanLimit','ResponseTooLarge','NoConfirmedText','PromptRejected')
-const keysOK = i => Object.keys(i).every(k=>['agent','description','prompt','sessionID'].includes(k)) &&
+statuses.push('Submitted','Running','AcceptedUnconfirmed','DispatchUnconfirmed','ScanLimit','ResponseTooLarge','NoConfirmedText','PromptRejected','ProjectUnavailable')
+statuses.push('ProjectOffline','ProjectCredentialUnavailable','ProjectUnauthorized','ProjectForbidden')
+const keysOK = i => Object.keys(i).every(k=>['agent','description','prompt','sessionID','project'].includes(k)) &&
+  (!Object.hasOwn(i,'project') || (projectID(i.project) && !('sessionID' in i))) &&
   (!('sessionID' in i) || (typeof i.sessionID==='string' && /^ses_[a-f0-9]{64}$/u.test(i.sessionID) && i.prompt==='read-result'))
 const fail = () => { throw Error('WSL dispatch not permitted') }
 const object = (properties, required) => ({type:'object',properties,required,additionalProperties:false})
@@ -46,24 +49,68 @@ function finish(r, key) {
   return {output:{status:r.status,...(r.remoteSessionID && {remoteSessionID:r.remoteSessionID}),output},content:output}
 }
 
-function readFrame(r) { return {key:r.key,text:r.text,title:r.title,mode:'read',proof:r.proof} }
+function readFrame(r) { return {key:r.key,text:r.text,title:r.title,mode:'read',proof:r.proof,...(r.target.id && {target:r.target})} }
 function annotate(reply, note) {
   reply.content += ` · ${note}`; reply.output.output=reply.content; return reply
 }
 
-export async function install(ctx, send, time) {
-  const watches=watcher(ctx,async (r,signal)=>finish(await send(readFrame(r),signal),r.key).output,time)
+function finishProject(r,key,reading) {
+  const reply=finish(r,key), {status}=reply.output
+  if (!reading && status==='DispatchUnconfirmed')
+    return annotate(reply,'Prompt acceptance is unknown; do not resend.')
+  const advice=Object.hasOwn(projectReadStops,status) ? projectReadStops[status] :
+    status==='ProjectOffline' ? 'Check that the configured WSL distro, Windows relay, and OpenCode are running.' : ''
+  if (advice) return annotate(reply,`${reading?'Read blocked; remote outcome unknown.':'Prompt was not sent.'} ${advice}`)
+  return reply
+}
+
+const projectDescription='wsl-remote only, new calls only. Select an operator-configured project ID, not a path. Omit for text-only mode; an unavailable project never falls back to text mode.'
+// Workflow convention, not a permission boundary. Preserve this exact wire text for reads.
+const projectPrompt='Work in the selected WSL working directory. Write to Windows only when the request explicitly designates a Windows output destination. '+
+  'Export only requested files. Do not delete Windows files. Do not rename or overwrite Windows files outside the requested export scope. '+
+  'Do not flash hardware from WSL; leave flashing and hardware tests to Windows. Respect native OpenCode permissions.\n\nTask:\n'
+
+export async function install(ctx, send, time, resolveProject=projectTarget) {
+  const project = async (id,signal) => { try { return await resolveProject(id,signal) } catch { return undefined } }
+  const read = async (r,signal) => {
+    if (r.target.id && !sameTarget(r.target,await project(r.target.id,signal)))
+      return {status:signal.aborted?'Aborted':'ProjectUnavailable',remoteSessionID:'ses_'+r.key}
+    return send(readFrame(r),signal)
+  }
+  const watches=watcher(ctx,async (r,signal)=>finish(await read(r,signal),r.key).output,time)
+  const installedInputs=new WeakSet()
   // Reject extras before the stock decoder drops them.
   await ctx.tool.hook('execute.before', event => {
-    if (event.tool==='subagent' && event.input?.agent===ROLE &&
-        !keysOK(event.input)) fail()
+    if (event.tool!=='subagent' || !event.input) return
+    if (Object.hasOwn(event.input,'project')) {
+      if (event.input.agent!==ROLE || !keysOK(event.input)) fail()
+      // Do not let an unsupported/changed tool decoder silently turn a project call into text mode.
+      if (!event.info?.input || !installedInputs.has(event.info.input)) throw Error('WSL ProjectUnavailable: project input schema unavailable')
+    }
+    if (event.input.agent===ROLE && !keysOK(event.input)) fail()
   })
   await ctx.tool.transform(editor => editor.update('subagent', tool => {
     const native = tool.execute
+    const fields=tool.input?.fields
+    if (typeof tool.input?.mapFields==='function' && fields && Object.keys(fields).sort().join(',')==='agent,description,model,prompt,sessionID') {
+      try {
+        // The pinned stock model field is optional String. Reuse its native validator,
+        // replacing its annotation, without resolving Effect from the plugin directory.
+        const revised=tool.input.mapFields(base=>({...base,project:base.model.annotate({description:projectDescription})}),{unsafePreserveChecks:true})
+        if (!revised.fields?.project || revised===tool.input) throw Error('Unsupported tool schema')
+        tool.input=revised
+        installedInputs.add(revised)
+      } catch { /* leave the stock schema installed; the raw hook refuses project calls */ }
+    }
     tool.output = outputSchema
     tool.description += '\nException: wsl-remote submits a Windows-to-WSL text task, not a local child. Submitted confirms acceptance only. Continue working; a plugin notice queues for the original parent and may wake it. Never re-send uncertain dispatches. With a confirmed receipt this parent may use this agent, sessionID=remoteSessionID, prompt="read-result" and a description. Read only; no replies or approvals. Automatic tracking is bounded; receipts expire after 24h or plugin reload.'
+    if (installedInputs.has(tool.input)) tool.description += '\n'+projectDescription
+    const projectEnabled=installedInputs.has(tool.input)
     tool.execute = async (input, call) => {
-      if (input.agent !== ROLE) return native(input,call)
+      if (input.agent !== ROLE) {
+        if (Object.hasOwn(input,'project')) fail()
+        return native(input,call)
+      }
       if (process.platform!=='win32' || call.codemode || call.automation || call.agent!==ROOT ||
           typeof call.id!=='string' || !call.id || typeof call.sessionID!=='string' || !call.sessionID || typeof call.messageID!=='string' || !call.messageID || !keysOK(input)) fail()
       const lookup = 'sessionID' in input, receipt = lookup && watches.get(input.sessionID)
@@ -73,11 +120,22 @@ export async function install(ctx, send, time) {
       const label=description.trim().replace(/\s+/gu,' ')
       if (!label || Buffer.byteLength(label)>160) fail()
       const title=lookup ? receipt.title : label
-      const text = lookup ? receipt.text : input.prompt
+      let text = lookup ? receipt.text : input.prompt
       if (typeof text!=='string' || !text.trim() || !text.isWellFormed() || Buffer.byteLength(text)>4096 ||
           /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(text)) fail()
       const key = lookup ? receipt.key : identity(call), outer = call.signal
-      const timer = AbortSignal.timeout(90000), active=AbortSignal.any([outer,watches.signal]), gate = AbortSignal.any([active,timer])
+      const active=AbortSignal.any([outer,watches.signal])
+      let target=lookup ? receipt.target : defaultTarget
+      if (Object.hasOwn(input,'project')) {
+        if (!projectEnabled) return annotate(finish({status:'ProjectUnavailable'},key),'Project input schema unavailable; prompt was not sent.')
+        text=projectPrompt+text
+        if (Buffer.byteLength(text)>4096) fail()
+        target=await project(input.project,active)
+        if (active.aborted) return finish({status:'Aborted'},key)
+        if (!target || target.id!==input.project) return finishProject({status:'ProjectUnavailable'},key,false)
+        target=Object.freeze({...target})
+      }
+      const timer = AbortSignal.timeout(90000), gate = AbortSignal.any([active,timer])
       const rootOnly = async () => {
         const parent = await ctx.session.get({sessionID:call.sessionID},{signal:gate})
         if (!original(parent,call.sessionID)) fail()
@@ -102,7 +160,8 @@ export async function install(ctx, send, time) {
       } finally { gate.removeEventListener('abort',interrupt) }
       if (lookup) {
         if (watches.get(input.sessionID)!==receipt) fail()
-        const reply=finish(await send(readFrame(receipt),active),key)
+        const frame=await read(receipt,active)
+        const reply=receipt.target.id ? finishProject(frame,key,true) : finish(frame,key)
         // Keep the length-delimited remote body intact; watch state is local metadata.
         return annotate(reply,receipt.state)
       }
@@ -110,14 +169,14 @@ export async function install(ctx, send, time) {
       // tool call or eviction of a task for which a receipt is about to arrive.
       const id='ses_'+key, slot=watches.reserve(id)
       let frame
-      try { frame=await send({key,text,title},active) } catch { /* pipe outcome unknown */ }
+      try { frame=await send({key,text,title,...(target.id && {target})},active) } catch { /* pipe outcome unknown */ }
       if (!frame || (frame.status==='Submitted' && (frame.accepted!==true || frame.remoteSessionID!==id)))
         frame={status:'DispatchUnconfirmed',remoteSessionID:id}
-      const reply=finish(frame,key)
+      const reply=target.id ? finishProject(frame,key,false) : finish(frame,key)
       if (reply.output.status!=='Submitted') return reply
-      Object.assign(slot,{accepted:true,parent:call.sessionID,key,text,title,proof:proof(call)})
+      Object.assign(slot,{accepted:true,parent:call.sessionID,key,text,title,proof:proof(call),target})
       const state=watches.start(slot)
-      return annotate(reply,watches.signal.aborted ? 'plugin closed; receipt lost; do not resend.' : `${state}. Same-parent read-result available until reload/24h; do not resend.`)
+      return annotate(reply,watches.signal.aborted ? 'plugin closed; receipt lost; do not resend.' : `${target.id ? `project=${target.id} · ` : ''}${state}. Same-parent read-result available until reload/24h; do not resend.`)
     }
   }))
   return ()=>watches.close()
