@@ -1,47 +1,99 @@
 # WSL Bridge
 
-此仓库的维护基线来自 OpenCode 已部署的 WSL Bridge，包含两个独立插件：
+让 Windows 上的 OpenCode 把任务派给 WSL 里已有的 OpenCode。本仓库是这套插件的源码，包含两个独立插件：
 
-| 插件 | 源码位置 | OpenCode 部署位置 |
+| 插件 | 源码 | 部署位置 |
 | --- | --- | --- |
-| WSL 派单 | `index.ts`、`connection/`、`plugin/` | `D:/AgentConfig/Opencode/Config/opencode/plugins/wsl-dialog/` |
-| WSL 状态侧栏 | `wsl-sidebar/` | `D:/AgentConfig/Opencode/Config/opencode/plugins/wsl-sidebar/` |
+| wsl-dialog（ID `workstation.wsl-dialog`） | 根目录 `index.ts`、`connection/`、`plugin/` | `D:/AgentConfig/Opencode/Config/opencode/plugins/wsl-dialog/` |
+| wsl-sidebar（ID `workstation.wsl-sidebar`） | `wsl-sidebar/` | `D:/AgentConfig/Opencode/Config/opencode/plugins/wsl-sidebar/` |
 
-两个插件各自带有 `connection/ConnectionHost.cs`，版本不同，不要互相覆盖。OpenCode 从部署目录加载插件，不直接加载此开发仓库；提交不会自动更新部署。
+wsl-dialog 在 `subagent` 工具里提供 `wsl-remote` 入口，orchestrator 在 Windows 会话中调用它，任务经本机 WSL relay 送到 WSL OpenCode 执行。wsl-sidebar 是独立的状态栏，在侧栏显示 WSL 后端是否可达。OpenCode 只从部署目录加载插件，不加载此仓库；提交不会自动更新部署。
 
-本地标签 `verified-baseline-20261204` 标记从部署目录核对的基线。核对范围为两个插件的相对路径和 SHA-256，不包括运行时测试。权限审批分支的改动未合入 `main`。
+## 使用方式
 
 <a id="project-mode"></a>
 
-## 桥接项目模式
+### 登记项目
 
-不传 `project` 时，仍走原来的文字模式：`Ubuntu-24_04`、`17861`、`/root`，会话工具权限全部拒绝。
-
-新派单可传 `project: "zephyr-demo"`，复用已运行的 WSL OpenCode 后端，不另建用户或 worker。一个发行版对应一个端口，同一端口可以登记多个工作目录。以下只是 [`plugin/projects.json`](plugin/projects.json) 的格式示例，仓库内的登记默认留空：
+项目登记在生产插件的 `plugin/projects.json`（即 `D:/AgentConfig/Opencode/Config/opencode/plugins/wsl-dialog/plugin/projects.json`），格式为 `[ID, 发行版, 端口, WSL 工作目录]`：
 
 ```json
 [
-  ["zephyr-demo", "Ubuntu-24_04", 17861, "/root/work/zephyr-demo"],
-  ["zephyr-tools", "Ubuntu-24_04", 17861, "/root/work/zephyr-tools"]
+  ["bridge-test", "Ubuntu-24_04", 17861, "/mnt/g/WSL-Bridge-Test"],
+  ["second-demo", "Ubuntu-24_04", 17861, "/root/work/second-demo"]
 ]
 ```
 
-- `project` 是登记 ID，不是任意 `workdir`。请先确认目录已存在，再登记其 WSL 绝对路径。桥接不会建目录；它在创建会话后和发送任务前分别核对后端返回的会话目录，不匹配就不发任务，也不回退到文字模式。
-- 项目任务沿用后端进程的 Linux 用户和 OpenCode 原有的工具权限。后端以 `root` 运行时，可以复用现有 Zephyr 环境；如果工具链只在交互式 shell 中初始化，任务仍需显式加载该环境。桥接不代批工具权限。
-- **工作目录和提示词都不是文件权限边界。** 后端原本可写的 Windows 挂载仍然可写，只应派发你信任的任务。派单时写明允许的 Windows 产物目录、文件和覆盖规则，例如「在 WSL 编译，只把生成的 `zephyr.hex` 导出到 `/mnt/g/Builds/demo/`，不要覆盖其他文件」。桥接附加提示，要求只在明确请求时写回 Windows，不执行烧录；任务文字与该提示合计最多 4 KiB（UTF‑8）。烧录由 Windows 侧另行执行。
-- `Submitted` 只代表任务已受理。用 `read-result` 回查时不再传 `project`；回执绑定原发行版、端口和目录。项目改绑后不会改走其他后端，也不要重发结果不确定的任务。
-- Windows 仍只连本机 WSL relay，后端仍限定 OpenCode `2.4.3`。登记其他后端前要核对实际的发行版与端口对应关系；检查到 relay 不等于验证了目标发行版。侧栏仍只显示原端口状态。旧 `sandbox/` 方案不是本模式的前置条件，不应继续按它部署。
+一个发行版对应一个端口，同一端口可以登记多个工作目录。`second-demo` 一行只是格式示例，实际部署目前只有 `bridge-test`。仓库里的 [`plugin/projects.json`](plugin/projects.json) 固定为 `[]`，只是模板，不要把本机目录提交进来。
 
-部署只使用 Git 中的插件文件，不包含本地 `sandbox/`、`stage/` 或测试。正式部署默认不登记项目；新增目录时只更新部署副本的 `plugin/projects.json`，不要把本机目录提交到仓库。插件在 OpenCode 下次加载时生效。
+登记前先确认目录已在 WSL 中存在——桥接不建目录。每次调用时重新读取该文件，改完立即生效，无需重启 OpenCode。`project` 参数是登记 ID，不是任意 workdir。
 
-### 项目派单故障
+### 派发任务
 
-| 状态 | 检查项 |
-| --- | --- |
-| `ProjectUnavailable` | 检查项目登记；旧回执只认原发行版、端口和目录。 |
-| `ProjectOffline` | 检查 WSL、relay 和 OpenCode 后端是否可达。已受理任务会继续有限回查。 |
-| `ProjectCredentialUnavailable`、`ProjectUnauthorized`、`ProjectForbidden` | 分别检查 Windows 凭据是否可用、后端是否接受该凭据、后端是否允许访问。 |
-| `VersionMismatch`、`ProfileMismatch` | 检查 OpenCode 版本、远端会话目录及配置是否匹配。 |
-| `DispatchUnconfirmed` | 任务可能已送达，不要重发；该状态不授予回查权限。 |
+在 orchestrator 会话里用 `subagent` 工具调用 `wsl-remote`，传入 `project`：
 
-自动回查因配置、凭据、访问或会话不匹配而停止，不表示远端任务已完成或取消。修复后，可凭已确认回执在原父会话中使用 `read-result`。
+```json
+{
+  "agent": "wsl-remote",
+  "description": "bridge-test pwd check",
+  "prompt": "运行 pwd -P 并报告输出。",
+  "project": "bridge-test"
+}
+```
+
+`Submitted` 只表示任务已被受理，不代表完成；`Succeeded` 才是完成。任务在远端异步执行，桥接会监视进度，把等待权限、完成或跟踪过期等通知排队发回原父会话。提交后继续做别的事即可，不要重发结果不确定的任务。
+
+### 回查结果
+
+用 `read-result` 回查：把回执里完整的 `remoteSessionID` 原样填入 `sessionID`（该 ID 本身已带 `ses_` 前缀），无需再传 `project`——回执已绑定原发行版、端口和目录：
+
+```json
+{
+  "agent": "wsl-remote",
+  "description": "read bridge-test result",
+  "prompt": "read-result",
+  "sessionID": "<remoteSessionID>"
+}
+```
+
+回查只允许原父会话、只读。回执在插件重载或 24 小时后失效；失效不代表远端任务被取消，只是桥接无法再用该回执回查。`DispatchUnconfirmed` 表示任务可能已送达但受理情况未知，此时不要重发。
+
+### 权限边界
+
+项目任务沿用后端进程的 Linux 用户（当前为 root）和 OpenCode 原有的工具权限。工作目录和提示词都不是文件权限边界：后端可写的 Windows 挂载仍然可写。需要在 Windows 侧产出文件时，在任务里写明允许的输出目录和覆盖规则，例如「在 WSL 编译，只把生成的 `zephyr.hex` 导出到 `/mnt/g/Builds/demo/`，不要覆盖其他文件」。桥接会在任务前附加一段提示（只在明确请求时写回 Windows、不烧录硬件），任务文字与该提示合计不超过 4 KiB。
+
+### 故障状态
+
+- `ProjectUnavailable`：项目未登记或已改绑。旧回执只认原发行版、端口和目录。
+- `ProjectOffline`：WSL、relay 或 OpenCode 后端不可达。
+- `ProjectCredentialUnavailable` / `ProjectUnauthorized` / `ProjectForbidden`：分别对应本地凭据缺失、无效或不可读，后端返回 401，后端返回 403。
+- `VersionMismatch` / `ProfileMismatch`：后端版本或会话目录不匹配。
+
+任务未发出时这些状态是终态；已受理后出现这些状态，含义取决于具体状态：永久停止回查（如凭据、权限、档案不匹配）只表示远端结果未知，不代表任务已完成或被取消，而 `ProjectOffline` 期间自动回查会继续有限次重试。修复后可凭回执用 `read-result` 手动查。
+
+### 纯文字模式
+
+不传 `project` 时走旧的纯文字模式：发到 `Ubuntu-24_04`、端口 17861、目录 `/root`，远端会话的工具权限全部拒绝。它适合纯问答或链路连通性检查，不能执行需要工具的任务。
+
+## 项目原理
+
+Windows 侧 OpenCode（当前 2.4.4）加载 wsl-dialog 后，流程是：
+
+1. 插件改写 `subagent` 工具：为 `wsl-remote` 增加 `project` 输入字段和输出校验。找不到可用的输入 schema 时，带 `project` 的调用直接拒绝，不会退化成纯文字模式。
+2. 调用时先做本地校验：只允许 orchestrator 的原始会话发起，`description` 与任务文字的长度、字符集受限；`read-result` 只认本插件发出的已受理回执。
+3. 带 `project` 的调用先按登记文件解析目标端点，再走 OpenCode 原生的 `subagent` 权限检查（`ctx.permission.assert`，视配置可能弹出审批）。通过后启动一个独立的 pwsh 进程执行 `plugin/dispatch.ps1`，由它再次解析并交叉核对登记。
+4. dispatch 经 `connection/ConnectionHost.cs` 连本机 loopback 上的 WSL relay 访问目标发行版里的 OpenCode 2.4.3（核对 `/api/info` 版本）。默认目标是 `Ubuntu-24_04` 的 `127.0.0.1:17861`；登记的项目可以使用其他已配置的 relay 端口。
+5. 创建远端会话并核对创建响应中的目录，投递任务前再取一次会话核对目录，两次都与登记一致才发送任务，否则报 `ProfileMismatch` 或不发任务。项目会话沿用后端原生工具权限，不带额外放行。
+6. Windows 侧不等待任务完成。受理成功后登记回执，由后台 watch 定期回查，把权限等待、完成或跟踪停止作为通知发回原父会话。本地管道失败只说明结果未知，不会推断远端已取消。
+
+路由或会话档案不符在发送前即失败，任务不会投递；任务已投递之后出现的失败则结果未知，按对应状态处理。
+
+wsl-sidebar 单独监控默认端点：侧栏显示 `Ubuntu-24_04` 的系统状态和 relay 端口，可选择每分钟做一次服务检查；`ready` 表示 `/api/info` 确认版本为 2.4.3。它不参与派单。
+
+## 维护
+
+- Git 仓库是唯一源码。部署时只复制仓库中已跟踪的插件文件（wsl-dialog：`index.ts`、`connection/`、`plugin/`；wsl-sidebar 整目录），不带 `sandbox/`、`stage/` 和 `tests/`。
+- 两个插件各有一份 `connection/ConnectionHost.cs`，版本不同，不要互相覆盖。
+- 部署副本里的 `plugin/projects.json` 是运行数据，更新代码时保留现有登记。
+- 改代码后需要 OpenCode 重新加载插件才生效（改 `projects.json` 不用）。
+- WSL 侧后端保持现状：官方 `Ubuntu-24_04`，root 运行，OpenCode 2.4.3，relay 端口 17861。
