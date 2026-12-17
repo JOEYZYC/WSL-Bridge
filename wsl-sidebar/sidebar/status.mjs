@@ -16,8 +16,9 @@ export const validCheck=input=>!!input && !Array.isArray(input) && Object.keys(i
 export function monitor(sample,now=()=>performance.now(),quota={next:0}) {
   let active,lastLocal=-Infinity,seen='',generation=null,evidence=null,system='unknown',service='unchecked',until=0
   const snapshot=()=>{
-    const left=Math.max(0,Math.ceil(until-now()))
-    return {system,relay:seen?'verified':'unknown',generation,evidence,service:evidence && !left?'expired':service,validForMs:left}
+    const at=now(), left=Math.max(0,Math.ceil(until-at))
+    const retryAfterMs=Math.max(0,Math.min(checkInterval,Math.ceil(quota.next-at)))
+    return {system,relay:seen?'verified':'unknown',generation,evidence,service:evidence && !left?'expired':service,validForMs:left,retryAfterMs}
   }
   async function run(mode) {
     let v

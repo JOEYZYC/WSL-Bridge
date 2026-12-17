@@ -30,7 +30,7 @@ try {
     $run.timer = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds(80))
     $result = Invoke-Dialogue $run $q
 } catch {
-    $status=Get-DispatchFailure $run $_.Exception
+    $status=if (Test-WireString $q.mode 'verify') { 'DispatchUnconfirmed' } else { Get-DispatchFailure $run $_.Exception }
     $result=@{status=$status}
     if ($run.attempted -or $run.accepted) { $result.remoteSessionID='ses_'+$q.key }
 } finally {

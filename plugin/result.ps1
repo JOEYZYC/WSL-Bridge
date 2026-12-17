@@ -42,20 +42,31 @@ function Assert-WireAssistant($m) {
     }
 }
 
-function Read-TurnSample($run, $q) {
+function Read-TurnSample($run, $q, [switch]$Verify) {
     $sid = 'ses_'+$q.key; $mid = 'msg_'+$q.key; $base = "/api/session/$sid"
     $ids = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $links = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $started = $false; $boundary = $true; $idle = $false; $lastID = $null; $created = $null; $next = $null; $limit = 16
-    $lengthStep=$false
-    for ($i=0; $i -lt 33; $i++) {
+    $lengthStep=$false; $failed=$false
+    # 33 valid pages including the terminator + 8 overflow retries = 41 list GETs.
+    # Only actual overflows spend retry budget, not successful growth.
+    $retriesLeft=8; $probe=$false; $streak=0; $threshold=2
+    for ($i=0; $i -lt 33;) {
         try { $page = Read-MessagePage $run $base $next $limit } catch {
             # A wide tool row may overflow the 1 MiB HTTP cap even with a short answer.
-            # Halve at the same cursor, then grow again after successful progress.
-            if ((Get-WireFailure $_.Exception) -ceq 'ResponseTooLarge' -and $limit -gt 1) { $limit=[int]($limit/2); continue }
+            # Retry this cursor. Back off only when a speculative doubling failed.
+            if ((Get-WireFailure $_.Exception) -ceq 'ResponseTooLarge' -and $limit -gt 1) {
+                if (!$retriesLeft) { throw 'ScanLimit' }
+                $retriesLeft--
+                if ($probe) { $threshold*=2 }
+                $probe=$false; $streak=0; $limit=[int]($limit/2)
+                continue
+            }
             throw
         }
         if (!$page.data.Count) {
+            if ($Verify -and !$started) { throw 'DispatchUnconfirmed' }
+            if ($failed) { throw 'TurnFailed' } # Only after proving no rows follow idle.
             if (!$idle) { return @{anchored=$started;expensive=($i -ge 4)} }
             # List pages are not a snapshot: an earlier page can contain the streaming
             # version of the same row that was completed before the next page's idle.
@@ -101,10 +112,22 @@ function Read-TurnSample($run, $q) {
             if ($m -isnot [Collections.IDictionary] -or $m.id -isnot [string] -or !$m.id.StartsWith('msg_', [StringComparison]::Ordinal) -or
                 $m.id.Length -gt 256 -or !$ids.Add($m.id) -or $m.type -isnot [string]) { throw 'UnexpectedTranscript' }
             if (!$started) {
+                # Before dispatch this session had no messages. For recovery, never
+                # skip earlier turns or infer acceptance from session activity alone.
+                if ($Verify) {
+                    if (!(Test-WireString $m.id $mid) -or $null -ne $m.metadata -or
+                        ($null -ne $m.sessionID -and !(Test-WireString $m.sessionID $sid)) -or
+                        ($null -ne $m.delivery -and !(Test-WireString $m.delivery 'steer'))) { throw 'UnexpectedTranscript' }
+                    foreach ($name in 'files','skills','agents') {
+                        if ($null -ne $m[$name] -and $m[$name] -isnot [array]) { throw 'UnexpectedTranscript' }
+                    }
+                }
                 if (!(Test-WireString $m.id $mid)) { $boundary = Test-WireString $m.type 'idle'; continue }
                 if (!$boundary -or !(Test-WireString $m.type 'user') -or !(Test-WireString $m.text $q.text) -or
                     $m.files.Count -or $m.skills.Count -or $m.agents.Count) { throw 'UnexpectedTranscript' }
-                $started=$true; continue
+                $started=$true
+                if ($Verify) { $run.anchored=$true }
+                continue
             }
             if ($idle) { throw 'UnexpectedTranscript' } # A send-only session should not have another turn.
             if (Test-WireString $m.type 'assistant') {
@@ -118,13 +141,18 @@ function Read-TurnSample($run, $q) {
                 ((Test-WireString $m.status 'completed') -or (Test-WireString $m.status 'running')) -and $null -eq $m.error) {
                 $lastID=$null; $lengthStep=$false # discard any summary and pre-compaction output
             } elseif (Test-WireString $m.type 'idle') {
-                if ((Test-WireString $m.outcome 'failed') -or (Test-WireString $m.outcome 'interrupted')) { throw 'TurnFailed' }
-                if (!(Test-WireString $m.outcome 'succeeded') -or $null -ne $m.error) { throw 'UnexpectedTranscript' }
+                $failed=(Test-WireString $m.outcome 'failed') -or (Test-WireString $m.outcome 'interrupted')
+                if (!$failed -and (!(Test-WireString $m.outcome 'succeeded') -or $null -ne $m.error)) { throw 'UnexpectedTranscript' }
                 $idle=$true
             } else { throw 'UnexpectedTranscript' }
         }
         $next=$page.cursor.next
-        $limit=[Math]::Min(16,2*$limit)
+        $i++
+        if ($probe) { $threshold=2; $probe=$false }
+        $streak++
+        if ($limit -lt 16 -and $retriesLeft -gt 0 -and $streak -ge $threshold) {
+            $limit*=2; $probe=$true; $streak=0
+        }
     }
     throw 'ScanLimit'
 }
@@ -139,18 +167,28 @@ function Read-Blocker($run,$sid) {
     }
 }
 
-function Read-DialogueResult($run,$q,[switch]$Wait) {
+function Read-DialogueResult($run,$q,[switch]$Wait,[switch]$Verify) {
     $sid='ses_'+$q.key
-    # This GET-only path is entered only after a valid receipt in this call, or from the
-    # plugin's same-parent accepted-ID table. No retry of create/prompt, no approve/answer.
+    # GET only. Recovery must anchor the original user message before any blocker
+    # or result can be returned; accepted receipts keep their blocker-first path.
     $clock=[Diagnostics.Stopwatch]::StartNew()
     for ($i=0; ; $i++) {
         $profile=(Invoke-BridgeHttp $run GET "/api/session/$sid").data
         Confirm-Profile $profile $sid $q.title $run.target -AfterSend
-        $pending=Read-Blocker $run $sid
-        if ($pending) { return $pending }
+        if (!$Verify) {
+            $pending=Read-Blocker $run $sid
+            if ($pending) { return $pending }
+        }
         $sampleError=$null
-        try { $sample=Read-TurnSample $run $q } catch { $sampleError=$_.Exception }
+        try { $sample=Read-TurnSample $run $q -Verify:$Verify } catch {
+            if ($Verify) {
+                $status=Get-WireFailure $_.Exception
+                if (!$run.anchored -or $status -cnotin @('TurnFailed','NoConfirmedText','NoBoundedText')) { throw }
+                return @{status=$status;remoteSessionID=$sid}
+            }
+            $sampleError=$_.Exception
+        }
+        if ($Verify -and $sample.status) { return $sample }
         $pending=Read-Blocker $run $sid
         $run.timer.Token.ThrowIfCancellationRequested()
         if ($pending) { return $pending }

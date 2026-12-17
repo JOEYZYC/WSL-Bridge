@@ -91,8 +91,159 @@ function Test-HttpDiagnostic($timer,$target,$q) {
     Must ((Get-DispatchFailure @{target=$target} $failure) -ceq 'ProjectOffline') 'Premature disconnect not classified'
 }
 
+function Test-Recovery($read,$resolved,$timer) {
+    $verify=$read.Clone(); $verify.mode='verify'
+    Assert-Task $verify
+    foreach ($field in 'proof','key','mode') {
+        $bad=$verify.Clone(); $bad[$field]+='x'
+        Expect-Failure InvalidInput { Assert-Task $bad }
+    }
+    $sid='ses_'+$verify.key
+    function Invoke-BridgeHttp($run,$method,$path,$body) {
+        $run.requests.Add("$method $path")
+        Must ($method -ceq 'GET' -and $null -eq $body) 'Recovery mutation attempted'
+        if ($path -ceq '/api/info') {
+            if ($run.variant -eq 'version') { return @{version='wrong'} }
+            return @{version='2.4.3'}
+        }
+        $base="/api/session/$sid"
+        if ($path -ceq $base) {
+            $s=$script:profile.Clone()
+            switch ($run.variant) {
+                'absent' { return @{data=$null} }
+                'owner' { $s.metadata=@{wslDialogOwner='wrong';wslDialogProject='demo'} }
+                'title' { $s.title='different' }
+                'project' { $s.metadata=@{wslDialogOwner=$verify.key;wslDialogProject='other'} }
+                'directory' { $s.location=@{directory='/root/zephyr'} }
+                'permissions' { $s.permissions=@(@{effect='allow'}) }
+            }
+            return @{data=$s}
+        }
+        if ($path -ceq "$base/message?limit=16&order=asc") {
+            $user=@{id='msg_'+$read.key;type='user';text=$read.text;sessionID=$sid;files=@()}
+            $rows=@($user)
+            switch ($run.variant) {
+                'empty' { return @{data=@();cursor=@{}} }
+                'timeout' { throw 'Timeout' }
+                'id' { $user.id='msg_other' }
+                'session' { $user.sessionID='ses_other' }
+                'text' { $user.text='编译' }
+                'type' { $user.type='assistant' }
+                'files' { $user.files=@('other') }
+                'skills' { $user.skills=@('other') }
+                'agents' { $user.agents=@('other') }
+                'metadata' { $user.metadata=@{other=$true} }
+                'prior' { $rows=@(@{id='msg_prev';type='idle'},$user) }
+                'extra' { $rows+=@{id='msg_extra';type='user';text='other'} }
+                {$_ -match '^(failed|interrupted)'} {
+                    $rows+=@{id='msg_end';type='idle';outcome=$run.variant.Split('-')[0]}
+                    if ($_ -like '*-same') { $rows+=@{id='msg_extra';type='user';text='other'} }
+                }
+                'done' {
+                    $rows+=@{id='msg_answer';type='assistant';agent='build';content=@();time=@{created=1}}
+                    $rows+=@{id='msg_end';type='idle';outcome='succeeded'}
+                }
+            }
+            return @{data=$rows;cursor=@{previous='prev';next='more'}}
+        }
+        if ($path -ceq "$base/message?limit=16&cursor=more") {
+            if ($run.variant -like '*-next') {
+                return @{data=@(@{id='msg_extra';type='user';text='other'});cursor=@{previous='p2';next='n2'}}
+            }
+            return @{data=@();cursor=@{}}
+        }
+        if ($path -ceq "$base/message/msg_answer") {
+            return @{data=@{id='msg_answer';type='assistant';agent='build';time=@{created=1;completed=2};finish='stop';content=@(@{type='text';text='answer'})}}
+        }
+        if ($path -ceq "$base/form") { return @{data=@()} }
+        if ($path -ceq "$base/permission") {
+            if ($run.variant -ceq 'pending') { return @{data=@(@{id='pending'})} }
+            return @{data=@()}
+        }
+        if ($path -ceq '/api/session/active') { return @{data=@{$sid=@{type='running'}}} }
+        throw "Unexpected verification request $path"
+    }
+    $expected=@{pending='PendingPermission';running='Running';done='Succeeded';failed='TurnFailed';interrupted='TurnFailed'}
+    $cases=@('version','absent','owner','title','project','directory','permissions','empty','timeout','id','session',
+        'text','type','files','skills','agents','metadata','prior','extra','pending','running','done','failed','interrupted',
+        'failed-same','failed-next','interrupted-same','interrupted-next')
+    foreach ($case in $cases) {
+        $run=@{target=$resolved;timer=$timer;variant=$case;requests=[Collections.Generic.List[string]]::new()}
+        $result=$null
+        try { $result=Invoke-Dialogue $run $verify } catch { if ($expected.Contains($case)) { throw } }
+        Must ($run.requests.Count -gt 0 -and !($run.requests -cnotmatch '^GET ') -and !$run.promptAttempted -and !$run.attempted) "Mutation: $case"
+        if ($expected.Contains($case)) {
+            Must ($run.accepted -and $result.verified -and $result.remoteSessionID -ceq $sid -and $result.status -ceq $expected[$case]) "Unverified: $case"
+            if ($case -eq 'done') { Must ($result.text -ceq 'answer') 'Missing detail text' }
+        } else {
+            Must (!$run.accepted -and $null -eq $result -and !($run.requests -match '/permission$')) "False acceptance: $case"
+        }
+        if ($case -match '^(failed|interrupted)') {
+            $status=if ($expected.Contains($case)) { 'TurnFailed' } else { 'UnexpectedTranscript' }
+            Expect-Failure $status { Invoke-Dialogue $run $read }
+        }
+    }
+    Write-Output "Recovery GET fixtures: $($cases.Count) passed"
+}
+
+function Test-PageBudget($q) {
+    function Invoke-BridgeHttp($run,$method,$path) {
+        if ($method -cne 'GET' -or $path -cnotmatch '/message\?limit=(\d+)&(.+)$') { throw 'Unexpected fixture request' }
+        $limit=[int]$Matches[1]
+        $expected=if ($run.offset) { 'cursor=n'+$run.offset } else { 'order=asc' }
+        Must ($Matches[2] -ceq $expected) 'Size retry advanced cursor'
+        $run.calls++
+        if ($run.offset -eq $run.sizes.Count) { return @{data=@();cursor=@{}} }
+        $end=[Math]::Min($run.offset+$limit,$run.sizes.Count)
+        $bytes=0
+        $rows=@(for ($n=$run.offset+1;$n -le $end;$n++) {
+            $bytes+=$run.sizes[$n-1]
+            if ($bytes -gt 1MB) {
+                $run.overflows+=$run.offset
+                throw 'ResponseTooLarge'
+            }
+            if ($n -eq 1) { @{id='msg_'+$q.key;type='user';text=$q.text} }
+            else { @{id="msg_$n";type='assistant';agent='build';content=@()} }
+        })
+        $run.offset=$end
+        return @{data=$rows;cursor=@{previous="p$end";next="n$end"}}
+    }
+    $sizes=@(1KB)*65
+    $sizes[1]=$sizes[2]=600KB
+    $run=@{sizes=$sizes;offset=0;calls=0;overflows=@()}
+    $sample=Read-TurnSample $run $q
+    Must ($sample.anchored -and $run.offset -eq 65 -and $run.calls -le 20) 'Mixed-width scan failed to recover'
+    Write-Output "Mixed-width scan: $($run.offset) rows in $($run.calls) list GETs"
+    foreach ($recovery in $false,$true) {
+        $run=@{sizes=@(600KB)*8+@(1KB)*112;offset=0;calls=0;overflows=@();accepted=!$recovery}
+        $sample=Read-TurnSample $run $q -Verify:$recovery
+        Must ($sample.anchored -and $run.offset -eq 120 -and $run.calls -le 33) 'Wide prefix prevented recovery'
+        Must (!$recovery -or $run.anchored) 'Missing verification anchor'
+        Write-Output "Wide prefix (verify=$recovery): $($run.offset) rows in $($run.calls) list GETs"
+        # Five initial overflows, successful growth back to 16, then four more
+        # overflows at the next wide cluster: no ninth retry at that cursor.
+        $run=@{sizes=@(600KB)*4+@(1KB)*30+@(600KB)*16;offset=0;calls=0;overflows=@();accepted=!$recovery}
+        Expect-Failure ScanLimit { Read-TurnSample $run $q -Verify:$recovery }
+        Must ($run.overflows.Count -eq 9 -and $run.offset -eq 34 -and $run.calls -eq 21) 'Overflow retry budget reset'
+    }
+    foreach ($width in 1,4,16) {
+        $run=@{sizes=@(1MB/$width)*(32*$width);offset=0;calls=0;overflows=@()}
+        $sample=Read-TurnSample $run $q
+        $retries=if ($width -eq 16) { 0 } else { 4+[Math]::Log2(16/$width) }
+        Must ($sample.anchored -and $sample.expensive -and $run.calls -eq (33+$retries)) 'Unexpected scan budget'
+        if ($width -eq 1) { Must (($run.overflows -join ',') -eq '0,0,0,0,2,6,14,30') 'Missing probe backoff' }
+    }
+    $run=@{sizes=@(600KB)*33;offset=0;calls=0;overflows=@()}
+    Expect-Failure ScanLimit { Read-TurnSample $run $q }
+    Must ($run.calls -eq 41 -and $run.offset -eq 33) 'Unbounded pagination'
+    $run=@{sizes=@(2MB);offset=0;calls=0;overflows=@()}
+    Expect-Failure ResponseTooLarge { Read-TurnSample $run $q }
+    Must ($run.calls -eq 5) 'Single-row overflow retried'
+}
+Test-PageBudget $q
+
 # No connection code is loaded; the only filesystem write is this disposable fixture.
-$tempRoot=Join-Path $env:LOCALAPPDATA 'Temp/opencode'
+$tempRoot=[IO.Path]::GetTempPath()
 $file=Join-Path $tempRoot ('wsl-bridge-fixture-'+[guid]::NewGuid()+'.json')
 function Write-Registry($rows) { [IO.File]::WriteAllText($file,(ConvertTo-Json -InputObject $rows -Compress -Depth 5)) }
 try {
@@ -189,6 +340,7 @@ try {
         $read.key=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($proof)))
         $script:profile.id='ses_'+$read.key; $script:profile.metadata.wslDialogOwner=$read.key
         Assert-Task $read
+        Test-Recovery $read $resolved $timer
         $script:requests.Clear()
         $r=Invoke-Dialogue @{target=$resolved;timer=$timer} $read
         Must ($r.status -ceq 'PendingPermission' -and !($script:requests -cnotmatch '^GET ')) 'Read used a mutating route'

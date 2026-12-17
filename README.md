@@ -56,7 +56,13 @@ wsl-dialog 在 `subagent` 工具里提供 `wsl-remote` 入口，orchestrator 在
 }
 ```
 
-回查只允许原父会话、只读。回执在插件重载或 24 小时后失效；失效不代表远端任务被取消，只是桥接无法再用该回执回查。`DispatchUnconfirmed` 表示任务可能已送达但受理情况未知，此时不要重发。
+回查只允许原父会话、只读。确认受理后自动跟踪最多 **30 分钟**。手动 `read-result` 仍可用，直到插件重载或派发预留满 **24 小时**，以先到者为准。跟踪停止、回执失效都不会取消远端任务。
+
+### 派发未确认时
+
+**`DispatchUnconfirmed` 不表示发送失败，不要重发。** 原父会话可用上面的 `read-result` 示例核查：填写返回的 `remoteSessionID`，不传 `project`，也不要再附原任务。新派发的未确认记录仅在插件内存中保留原始调用证明、标题、完整任务文字及目标绑定，期限与回执相同。旧版没有保存这些内容的记录、已过期或重载前的记录，不能凭 ID 恢复。
+
+核查仍需通过原权限检查，只向远端发 GET，不创建会话、不投递任务、不批准权限。桥接核对原目标、版本、会话档案和首条用户消息的 ID 与完整文字（含项目提示前缀）。仅有同名会话、待审批状态或空记录都不够。未找到、尚未写入消息、改绑、超时或证据不符时仍为 `DispatchUnconfirmed`，可在原期限内稍后再查。核实后，未结束的任务按正常容量恢复跟踪；已读到终态则直接返回，不再安排重复通知。核查不会延长 24 小时期限。
 
 ### 权限边界
 
@@ -80,7 +86,7 @@ wsl-dialog 在 `subagent` 工具里提供 `wsl-remote` 入口，orchestrator 在
 Windows 侧 OpenCode（当前 2.4.4）加载 wsl-dialog 后，流程是：
 
 1. 插件改写 `subagent` 工具：为 `wsl-remote` 增加 `project` 输入字段和输出校验。找不到可用的输入 schema 时，带 `project` 的调用直接拒绝，不会退化成纯文字模式。
-2. 调用时先做本地校验：只允许 orchestrator 的原始会话发起，`description` 与任务文字的长度、字符集受限；`read-result` 只认本插件发出的已受理回执。
+2. 调用时先做本地校验：只允许 orchestrator 的原始会话发起，`description` 与任务文字的长度、字符集受限；`read-result` 只认本插件在原父会话下保存的已受理回执或可核查的未确认记录。
 3. 带 `project` 的调用先按登记文件解析目标端点，再走 OpenCode 原生的 `subagent` 权限检查（`ctx.permission.assert`，视配置可能弹出审批）。通过后启动一个独立的 pwsh 进程执行 `plugin/dispatch.ps1`，由它再次解析并交叉核对登记。
 4. dispatch 经 `connection/ConnectionHost.cs` 连本机 loopback 上的 WSL relay 访问目标发行版里的 OpenCode 2.4.3（核对 `/api/info` 版本）。默认目标是 `Ubuntu-24_04` 的 `127.0.0.1:17861`；登记的项目可以使用其他已配置的 relay 端口。
 5. 创建远端会话并核对创建响应中的目录，投递任务前再取一次会话核对目录，两次都与登记一致才发送任务，否则报 `ProfileMismatch` 或不发任务。项目会话沿用后端原生工具权限，不带额外放行。
@@ -88,12 +94,24 @@ Windows 侧 OpenCode（当前 2.4.4）加载 wsl-dialog 后，流程是：
 
 路由或会话档案不符在发送前即失败，任务不会投递；任务已投递之后出现的失败则结果未知，按对应状态处理。
 
-wsl-sidebar 单独监控默认端点：侧栏显示 `Ubuntu-24_04` 的系统状态和 relay 端口，可选择每分钟做一次服务检查；`ready` 表示 `/api/info` 确认版本为 2.4.3。它不参与派单。
+wsl-sidebar 单独监控默认端点：侧栏显示 `Ubuntu-24_04` 的系统状态和 relay 端口，不参与派单。用户启用监控后，同一安装在同一服务进程内每 60 秒最多启动一次服务检查。命中缓存时按剩余限流时间调度；旧响应没有 `retryAfterMs` 时仍等待一分钟。`ready` 表示 `/api/info` 确认版本为 2.4.3，证据有效期 120 秒。relay 代际变化后需重新启用。
+
+## 环境与离线验证
+
+- Windows 插件由 OpenCode 加载，依赖宿主的 `@opencode/plugin`、TUI 的 `@opentui/solid` 和 `solid-js`。仓库没有独立的包清单、锁文件、`tsconfig` 或 `.csproj`。Node.js 24 用于离线测试，不替代插件宿主。
+- 脚本要求 PowerShell 7.5 或更高版本。`plugin/spawn.mjs` 与 `wsl-sidebar/sidebar/worker.mjs` 均使用工作站稳定绝对路径 `D:/Dev/Utilities/PowerShell/pwsh.exe`（本机验证为 7.6.6，.NET 10.0.12），不依赖版本目录，也不回退到 PATH。
+- 在仓库根目录，用本工作站的 PowerShell 运行：
+
+```powershell
+pwsh -NoProfile -NonInteractive -Command '. D:/Dev/Station/Profiles/node-24.ps1; & ./tests/verify.ps1'
+```
+
+验证脚本读取两个启动器的路径，核对文件后分别启动 PowerShell 查询版本，不执行派发或探测脚本。随后检查 MJS、可擦除类型的 TS 和 PowerShell 语法，分别编译两份 C# 并检查所需 API，再运行 `node --test tests/projects.test.mjs tests/sidebar.test.mjs` 和 `pwsh -NoProfile -NonInteractive -File tests/projects.test.ps1`。夹具只用模拟传输和系统临时目录，不启动 WSL、不读取凭据、不连接服务。通过不代表 TS 类型、TSX、插件加载或真实链路已验证。
 
 ## 维护
 
 - Git 仓库是唯一源码。部署时只复制仓库中已跟踪的插件文件（wsl-dialog：`index.ts`、`connection/`、`plugin/`；wsl-sidebar 整目录），不带 `sandbox/`、`stage/` 和 `tests/`。
-- 两个插件各有一份 `connection/ConnectionHost.cs`，版本不同，不要互相覆盖。
+- 两份 `connection/ConnectionHost.cs` 都定义 `WslOpenCodeConnection.Host`，须分别编译，不能混用或互相覆盖。dialog 用 `CheckListener()` 和 `OpenClient()`；sidebar 还依赖 `ListenerWitness()` 和 `OpenClient(string expectedWitness)`。
 - 部署副本里的 `plugin/projects.json` 是运行数据，更新代码时保留现有登记。
 - 改代码后需要 OpenCode 重新加载插件才生效（改 `projects.json` 不用）。
 - WSL 侧后端保持现状：官方 `Ubuntu-24_04`，root 运行，OpenCode 2.4.3，relay 端口 17861。

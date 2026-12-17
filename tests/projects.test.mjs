@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {install} from '../plugin/bridge.mjs'
+import {limits,watcher} from '../plugin/watch.mjs'
 import {defaultTarget, projectRegistry, projectTarget} from '../plugin/projects.mjs'
 
 const distro='Ubuntu-24_04', directory='/root/Zephyr'
@@ -18,7 +19,7 @@ const time={now:()=>0,later:()=>0,cancel:()=>{}}
 function watchClock() {
   let now=0
   const timers=new Map()
-  return {now:()=>now,later:(f,ms)=>{timers.set(f,now+ms); return f},cancel:f=>timers.delete(f),
+  return {now:()=>now,later:(f,ms)=>{timers.set(f,now+ms); return f},cancel:f=>timers.delete(f),pending:()=>timers.size,
     async tick(ms){
       now+=ms
       for (const [f,due] of [...timers]) if (due<=now) { timers.delete(f); f() }
@@ -49,6 +50,156 @@ async function setup({supported=true,resolve,respond,clock=time}={}) {
   }
   return {tool,frames,approvals,notices,close,invoke,remap(value){current=value}}
 }
+
+const lookup=sessionID=>({...task,description:'Verify original',sessionID,prompt:'read-result'})
+
+for (const stage of ['parent','read','synthetic']) test(`receipt expiry during ${stage} cancels watch even if ID is reused`,async t=>{
+  const clock=watchClock(), gate=Promise.withResolvers(), key='a'.repeat(64), id='ses_'+key
+  let pending, sent=0
+  async function pause(where,signal) {
+    if (where===stage) {pending=signal;await gate.promise} // SDK may ignore cancellation
+  }
+  const ctx={session:{
+    async get(_,opts){await pause('parent',opts.signal);return {id:parent,agent:'orchestrator'}},
+    async synthetic(n,opts){sent++;await pause('synthetic',opts.signal);return {...n,type:'synthetic',payload:n}},
+  }}
+  const w=watcher(ctx,async (_,signal)=>{await pause('read',signal);return {status:'Succeeded',output:'answer'}},clock)
+  t.after(w.close)
+  const r=Object.assign(w.reserve(id),{key,parent,accepted:true})
+  await clock.tick(limits.receiptTTL-limits.first-1)
+  w.start(r);await clock.tick(limits.first);assert.ok(pending)
+  await clock.tick(1);const replacement=w.reserve(id)
+  gate.resolve();await clock.tick(limits.tick)
+  assert.equal(sent,stage==='synthetic'?1:0)
+  assert.equal(pending.aborted,true);assert.equal(r.state,'receipt expired')
+  assert.equal(w.get(id),replacement);assert.equal(clock.pending(),1)
+})
+
+test('uncertain project requires same parent, approval, original binding and proof; verified pending resumes once',async t=>{
+  const clock=watchClock(), gate=Promise.withResolvers()
+  const m=await setup({clock,respond:async (q,f)=>{
+    if (!q.mode) return {status:'DispatchUnconfirmed',accepted:false}
+    if (q.mode==='read') return f
+    await gate.promise
+    return {...f,status:'PendingPermission',verified:true}
+  }});t.after(m.close)
+  const input={...task,project:'demo'}, first=await m.invoke(input)
+  assert.match(first.content,/do not resend.*read-result/)
+  const read=lookup(first.output.remoteSessionID)
+  await clock.tick(6000);assert.equal(m.frames.length,1)
+  await assert.rejects(m.invoke(read,{sessionID:'other'}),/not permitted/)
+  await assert.rejects(m.invoke({...read,project:'demo'}),/not permitted/)
+  assert.equal(m.approvals.length,1)
+  m.remap({...project,port:18000})
+  const blocked=await m.invoke(read)
+  assert.equal(blocked.output.status,'DispatchUnconfirmed');assert.doesNotMatch(blocked.content,/not sent/)
+  assert.equal(m.frames.length,1);m.remap(project)
+  const pending=m.invoke(read,{id:'verify1'})
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal((await m.invoke(read,{id:'verify2'})).output.status,'DispatchUnconfirmed')
+  assert.equal(m.approvals.length,4);assert.equal(m.frames.length,2)
+  assert.deepEqual(m.frames[1],{...m.frames[0],mode:'verify',proof:JSON.stringify(['wsl-remote:v1',parent,'msg_parent','tool1'])})
+  gate.resolve();assert.match((await pending).content,/verified; watch scheduled/)
+  await clock.tick(3000);await clock.tick(1000)
+  assert.deepEqual(m.frames.map(f=>f.mode),[undefined,'verify','read'])
+  assert.equal((await m.invoke(read)).output.status,'Running')
+  await assert.rejects(m.invoke(input),/already attempted/)
+})
+
+test('pipe loss and malformed submission retain context; verified terminal read does not notify twice',async t=>{
+  for (const lost of [null,undefined,{status:'Submitted',accepted:false},{status:'DispatchUnconfirmed',remoteSessionID:'wrong'}]) {
+    const clock=watchClock()
+    const m=await setup({clock,respond:(q,f)=>{
+      if (q.mode) return {...f,verified:true,status:'Succeeded',text:'answer'}
+      if (lost===null) throw Error('pipe')
+      return lost
+    }});t.after(m.close)
+    const {output}=await m.invoke(task)
+    assert.equal(output.status,'DispatchUnconfirmed')
+    const result=await m.invoke(lookup(output.remoteSessionID))
+    assert.equal(result.output.status,'Succeeded');assert.match(result.content,/answer/)
+    assert.equal(m.frames[1].mode,'verify');assert.equal(m.frames[1].text,task.prompt)
+    await clock.tick(30000);assert.equal(m.frames.length,2);assert.equal(m.notices.length,0)
+    await m.invoke(lookup(output.remoteSessionID));assert.equal(m.frames[2].mode,'read')
+  }
+})
+
+test('no promotion from status alone, wrong ID, failed reads, rebinding during verification or late evidence',async t=>{
+  const clock=watchClock(), gate=Promise.withResolvers()
+  const replies=[{verified:false},{accepted:false},{remoteSessionID:'wrong'},{status:'Submitted'},
+    {status:'ProfileMismatch'},{status:'Timeout'},{status:'ProjectUnavailable'},null]
+  let remap=true
+  const m=await setup({clock,respond:async (q,f)=>{
+    if (!q.mode) return {status:'DispatchUnconfirmed'}
+    const ok={...f,status:'Succeeded',text:'private',verified:true}
+    if (replies.length) {
+      const next=replies.shift();if (!next) throw Error('lost')
+      return {...ok,...next}
+    }
+    if (remap) {m.remap(undefined);return ok}
+    await gate.promise;return {...ok,status:'Running'}
+  }});t.after(m.close)
+  const read=lookup((await m.invoke({...task,project:'demo'})).output.remoteSessionID)
+  for (let i=0;i<9;i++) {
+    const r=await m.invoke(read)
+    assert.equal(r.output.status,'DispatchUnconfirmed');assert.doesNotMatch(r.content,/private|not sent|watch scheduled/)
+  }
+  m.remap(project);remap=false
+  const late=m.invoke(read);await new Promise(resolve=>setImmediate(resolve))
+  await clock.tick(limits.receiptTTL);gate.resolve()
+  assert.equal((await late).output.status,'DispatchUnconfirmed')
+  assert.equal(clock.pending(),0);await assert.rejects(m.invoke(read),/not permitted/)
+  assert.ok(m.frames.slice(1).every(f=>f.mode==='verify'))
+})
+
+test('unconfirmed slots expire on close and a bare ID cannot restore them',async ()=>{
+  const m=await setup({respond:()=>({status:'DispatchUnconfirmed'})})
+  const read=lookup((await m.invoke(task)).output.remoteSessionID);m.close()
+  await assert.rejects(m.invoke(read),/not permitted/)
+  const fresh=await setup();await assert.rejects(fresh.invoke(read),/not permitted/)
+  assert.equal(fresh.frames.length,0);fresh.close()
+})
+
+test('confirmed pre-prompt failures release capacity, timer and same-call reservation',async t=>{
+  const clock=watchClock()
+  let failure={status:'ProjectOffline',accepted:false}
+  const m=await setup({clock,respond:(_,frame)=>failure??frame}); t.after(m.close)
+  const input={...task,project:'demo'}
+  for (let i=0;i<=limits.receipts;i++) {
+    assert.equal((await m.invoke(input,{id:String(i)})).output.status,'ProjectOffline')
+    assert.equal(clock.pending(),0)
+  }
+  for (const status of ['ProjectUnavailable','ProjectCredentialUnavailable','VersionMismatch','InvalidInput','TransportError']) {
+    failure={status,accepted:false}
+    assert.equal((await m.invoke(input)).output.status,status)
+  }
+  failure={status:'ProfileMismatch',accepted:false,remoteSessionID:'ses_'+m.frames.at(-1).key}
+  assert.equal((await m.invoke(input)).output.status,'ProfileMismatch')
+  failure={status:'Aborted'}
+  assert.equal((await m.invoke(input)).output.status,'Aborted')
+  assert.equal(clock.pending(),0)
+  failure=null
+  assert.equal((await m.invoke(input)).output.status,'Submitted')
+  await assert.rejects(m.invoke(input),/already attempted/)
+})
+
+test('unknown, malformed, conflicting or possibly accepted dispatches stay reserved',async t=>{
+  const clock=watchClock()
+  const failures=[undefined,{status:'DispatchUnconfirmed',accepted:false},{status:'PromptRejected',accepted:false},
+    {status:'InvalidReceipt',accepted:false},{status:'Submitted',accepted:false},{status:'ProjectOffline',accepted:true},
+    {status:'Timeout'},{status:'TransportError',accepted:false,remoteSessionID:'wrong'},{status:'unknown',accepted:false}]
+  const m=await setup({clock,respond:()=>{if (!failures.length) throw Error('lost pipe');return failures.shift()}}); t.after(m.close)
+  const total=failures.length+1
+  for (let i=0;i<total;i++) {
+    const call={id:String(i)}
+    await m.invoke(task,call)
+    await assert.rejects(m.invoke(task,call),/already attempted/)
+    assert.equal(clock.pending(),i+1)
+  }
+  assert.equal(m.frames.length,total)
+  await clock.tick(limits.receiptTTL)
+  assert.equal(clock.pending(),0)
+})
 
 test('registry is empty by default and routes several directories per exact endpoint',async ()=>{
   assert.equal(await projectTarget('demo'),undefined)

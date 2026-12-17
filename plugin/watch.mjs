@@ -47,15 +47,18 @@ export function watcher(ctx, read, time=clock) {
     }
     schedule()
   }
-  function stop(j,state) { jobs.delete(j); j.r.state=state }
+  function stop(j,state) { jobs.delete(j); j.r.state=state; j.controller.abort() }
   async function step(j) {
     const {r}=j
+    const current=()=>!signal.aborted && jobs.has(j) && receipts.get('ses_'+r.key)===r && time.now()<r.expiresAt
+    if (!current()) return
+    const live=AbortSignal.any([signal,j.controller.signal])
     if (!j.outbox && time.now()>=j.end) {
       j.outbox=notice(r,'tracking expired',`Watch expired for ses_${r.key}; remote outcome unknown. Use same-parent read-result.`)
     }
     if (!j.outbox) {
-      const result=await read(r,signal)
-      if (signal.aborted || !jobs.has(j)) return
+      const result=await read(r,live)
+      if (!current()) return
       const {status,output}=result
       if (status.startsWith('Pending') && !j.pending) {
         j.pending=true; j.outbox=notice(r,'pending',output+' · state only; tracking continues.')
@@ -70,17 +73,18 @@ export function watcher(ctx, read, time=clock) {
     const n=j.outbox
     const state=n.description==='WSL bridge · project tracking stopped' ? 'project tracking stopped; ' : ''
     try {
-      const gate=AbortSignal.any([signal,AbortSignal.timeout(15000)])
+      const gate=AbortSignal.any([live,AbortSignal.timeout(15000)])
       const parent=await ctx.session.get({sessionID:r.parent},{signal:gate})
+      if (!current()) return
       if (!original(parent,r.parent) || parent.time?.archived!=null) return stop(j,state+'parent unavailable; notice not sent')
       gate.throwIfAborted()
       const ack=await ctx.session.synthetic(n,{signal:gate})
+      if (!current()) return
       if (ack?.id!==n.id || ack.sessionID!==n.sessionID || ack.type!=='synthetic' ||
           ack.payload?.text!==n.text || ack.payload.description!==n.description) throw Error('unconfirmed local admission')
-      if (signal.aborted) return
       if (n.description!=='WSL bridge · pending') return stop(j,state+(parent.revert?'notice admitted (parent revert staged)':'notice admitted'))
     } catch {
-      if (signal.aborted || ++j.attempts<limits.attempts) return // retain exact notice + id, never send a WSL prompt
+      if (!current() || ++j.attempts<limits.attempts) return // retain exact notice + id, never send a WSL prompt
       if (n.description!=='WSL bridge · pending') return stop(j,state+'notice unconfirmed; use manual read')
     }
     j.outbox=undefined; j.attempts=0 // no second pending notice; continue to the terminal result
@@ -91,15 +95,24 @@ export function watcher(ctx, read, time=clock) {
     reserve(id) {
       if (signal.aborted || receipts.has(id)) throw Error('WSL dispatch already attempted or unavailable; do not resend')
       if (receipts.size>=limits.receipts) throw Error('WSL receipt capacity reached; no dispatch attempted')
-      const r={accepted:false}; receipts.set(id,r)
-      r.expiry=time.later(()=>receipts.delete(id),limits.receiptTTL)
+      const r={accepted:false,expiresAt:time.now()+limits.receiptTTL}; receipts.set(id,r)
+      r.expiry=time.later(()=>{
+        if (receipts.get(id)!==r) return
+        receipts.delete(id)
+        // A late recovery may start a watch near the original receipt deadline.
+        for (const job of jobs) if (job.r===r) stop(job,'receipt expired')
+      },limits.receiptTTL)
       return r
+    },
+    release(id,r) {
+      if (r.accepted || receipts.get(id)!==r) return
+      time.cancel(r.expiry); receipts.delete(id)
     },
     start(r) {
       if (signal.aborted) return 'plugin closed; receipt unavailable'
       if (jobs.size>=limits.watches) return r.state='watch full; manual read only'
       const now=time.now()
-      jobs.add({r,end:now+limits.ttl,due:now+limits.first,delay:limits.first,attempts:0})
+      jobs.add({r,controller:new AbortController(),end:now+limits.ttl,due:now+limits.first,delay:limits.first,attempts:0})
       schedule(); return r.state='watch scheduled'
     },
     close() {

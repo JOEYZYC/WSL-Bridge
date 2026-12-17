@@ -41,7 +41,7 @@ function Assert-Task($q) {
     if ($q -isnot [Collections.IDictionary]) { throw 'InvalidInput' }
     $keys=@('key','text','title')
     if ($q.psbase.Keys -ccontains 'mode') {
-        if (!(Test-WireString $q.mode 'read') -or !(Test-ReceiptProof $q)) { throw 'InvalidInput' }
+        if (!((Test-WireString $q.mode 'read') -or (Test-WireString $q.mode 'verify')) -or !(Test-ReceiptProof $q)) { throw 'InvalidInput' }
         $keys+=@('mode','proof')
     }
     if ($q.psbase.Keys -ccontains 'target') {
@@ -86,6 +86,17 @@ function Invoke-Dialogue($run, $q) {
         $run.accepted=$true # private pipe, validated by same-parent Windows bridge before spawn
         return Read-DialogueResult $run $q
     }
+    if (Test-WireString $q.mode 'verify') {
+        # Unlike read, neither the local proof nor a matching session proves delivery.
+        $run.anchored=$false
+        $result=Read-DialogueResult $run $q -Verify
+        if (!$run.anchored) { throw 'DispatchUnconfirmed' }
+        $run.timer.Token.ThrowIfCancellationRequested()
+        $run.accepted=$true
+        $result.verified=$true
+        return $result
+    }
+    if ($null -ne $q.mode) { throw 'InvalidInput' }
     $create = @{id=$id; title=$title; agent='build'; metadata=@{wslDialogOwner=$q.key}}
     if ($run.target.id) {
         $create.location=@{directory=$run.target.directory}

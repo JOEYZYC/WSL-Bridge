@@ -2,7 +2,7 @@ import {spawn} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 
 const file=fileURLToPath(new URL('./status.ps1',import.meta.url))
-const pwsh='D:/Dev/Utilities/PowerShell/7.6.6/pwsh.exe'
+const pwsh='D:/Dev/Utilities/PowerShell/pwsh.exe'
 export function sample(mode,expected) {
   if (process.platform!=='win32' || !['local','check'].includes(mode)) return Promise.resolve(null)
   if (mode==='check' && (typeof expected!=='string' || !/^\d{1,10}:\d{1,19}$/.test(expected))) return Promise.resolve(null)

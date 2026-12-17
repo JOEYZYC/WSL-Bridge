@@ -14,12 +14,13 @@ export function watchRow(request,update,clock=globalThis,now=()=>performance.now
   function schedule() {
     clock.clearTimeout(wake)
     if (!mounted || busy) return
-    wake=clock.setTimeout(()=>void refresh(nextCheck<=now()?'check':'local'),Math.max(0,Math.min(nextCheck,nextLocal)-now()))
+    wake=clock.setTimeout(()=>void refresh(nextCheck<=now()?'check':'local'),Math.max(0,Math.ceil(Math.min(nextCheck,nextLocal)-now())))
   }
   function accept(v,started) {
     if (!systems.includes(v?.system) || !relays.includes(v.relay) || !services.includes(v.service) ||
         (v.relay==='verified'?v.system!=='running' || !validGeneration(v.generation):v.generation!==null) ||
         (v.service==='unchecked'?v.evidence!==null:!validGeneration(v.evidence) || v.relay!=='verified') ||
+        (v.retryAfterMs!==undefined && (!Number.isInteger(v.retryAfterMs) || v.retryAfterMs<0 || v.retryAfterMs>checkInterval)) ||
         !Number.isInteger(v.validForMs) || v.validForMs<0 || v.validForMs>freshness) throw Error('Invalid status')
     if (consent && v.generation!==consent.generation) disarm()
     // Set one conservative monotonic deadline per authenticated observation. A
@@ -45,7 +46,8 @@ export function watchRow(request,update,clock=globalThis,now=()=>performance.now
       const v=await request(mode,AbortSignal.any(signals),checking?permit.generation:undefined)
       if (!mounted || (checking && permit!==consent)) return
       accept(v,started)
-      if (checking && consent) nextCheck=now()+checkInterval
+      // Old servers omit the hint. Never spin if quota expired during a slow check.
+      if (checking && consent) nextCheck=now()+(v.retryAfterMs || checkInterval)
     } catch {
       if (!mounted || (checking && permit!==consent)) return
       clock.clearTimeout(expiry);state=unknown();disarm()

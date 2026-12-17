@@ -1,7 +1,7 @@
 import {spawn} from 'node:child_process'
 import {fileURLToPath} from 'node:url'
 
-const pwsh = 'D:/Dev/Utilities/PowerShell/7.6.6/pwsh.exe'
+const pwsh = 'D:/Dev/Utilities/PowerShell/pwsh.exe'
 const script = fileURLToPath(new URL('./dispatch.ps1', import.meta.url))
 
 export function send(q, signal) {
