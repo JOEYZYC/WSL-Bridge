@@ -12,7 +12,7 @@ export const projectReadStops = Object.freeze({
   ProjectCredentialUnavailable:'Check the Windows credential enrollment for this endpoint.',
   ProjectUnauthorized:'HTTP 401. Check that the Windows and OpenCode credentials match.',
   ProjectForbidden:'HTTP 403. Check the configured OpenCode authentication and access policy.',
-  VersionMismatch:'Check that the configured endpoint exposes OpenCode 2.4.3.',
+  VersionMismatch:'Check that the configured endpoint exposes a stable OpenCode 2.x.y release (optional +build metadata).',
   ProfileMismatch:'The session is missing or does not match the expected project profile. Check the original endpoint and session configuration.',
 })
 

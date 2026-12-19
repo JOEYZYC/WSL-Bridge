@@ -25,7 +25,10 @@ $wireHttp=${function:Invoke-BridgeHttp}
 function Invoke-BridgeHttp($run,$method,$path,$body) {
     $script:requests.Add("$method $path")
     switch -Regex ("$method $path") {
-        '^GET /api/info$' { return @{version=if ($script:variant -eq 'version') { 'wrong' } else { '2.4.3' }} }
+        '^GET /api/info$' {
+            if ($run.client) { return & $wireHttp $run $method $path }
+            return @{version='2.5.0'}
+        }
         '^POST /api/session$' {
             $script:create=$body
             $dir=if ($body.location) { $body.location.directory } else { '/root' }
@@ -51,6 +54,50 @@ function Invoke-BridgeHttp($run,$method,$path,$body) {
         }
         default { throw "Unexpected fake request: $method $path" }
     }
+}
+
+function Test-BridgeVersions($timer,$target,$q) {
+    . "$PSScriptRoot/../wsl-sidebar/sidebar/status.ps1"
+    $client=[pscustomobject]@{body='';MaxResponseContentBufferSize=0}
+    $client | Add-Member ScriptMethod OpenClient { return $this }
+    $client | Add-Member ScriptMethod Dispose {}
+    $client | Add-Member ScriptMethod SendAsync {
+        param($request,$token)
+        return $this.GetAsync($request.RequestUri.OriginalString,$token)
+    }
+    $client | Add-Member ScriptMethod GetAsync {
+        param($path,$token)
+        Must ($path -ceq '/api/info') 'Unexpected version probe'
+        $response=[Net.Http.HttpResponseMessage]::new([Net.HttpStatusCode]::OK)
+        $response.Content=[Net.Http.StringContent]::new($this.body)
+        return [Threading.Tasks.Task]::FromResult[Net.Http.HttpResponseMessage]($response)
+    }
+    $cases=@{
+        ready=@('2.0.0','2.4.3','2.15.102','2.5.0+CI-1.002')
+        version=@('1.9.9','3.0.0','2.1.0-rc.1','2.1.0-beta+build','2.01.0','2.1.00','2.1','2.1.0.0',
+            'v2.1.0',' 2.1.0','2.1.0 ',"2.1.0`n","2.1.0+ci`r`n",'2.１.0','2.1.0+','2.1.0+a..b','2.1.0+a_1','2.1.0+a.','')
+        unconfirmed=@($null,2,$true,@{},@('2.4.3'))
+    }
+    $count=0
+    foreach ($expected in $cases.Keys) {
+        foreach ($value in $cases[$expected]) {
+            $client.body=ConvertTo-Json -Compress -InputObject @{version=$value}
+            Must ((Read-BridgeVersion $client 'fixture') -ceq $expected) "Sidebar expected $expected for $($client.body)"
+            $script:requests.Clear()
+            $run=@{target=$target;timer=$timer;client=$client}
+            if ($expected -ceq 'ready') {
+                Must ((Invoke-Dialogue $run $q).status -ceq 'Submitted') "Dispatch rejected $($client.body)"
+            } else {
+                Expect-Failure VersionMismatch { Invoke-Dialogue $run $q }
+                Must ($script:requests.Count -eq 1) 'Version mismatch reached a session request'
+            }
+            $count++
+        }
+    }
+    $client.body='[{"version":"2.4.3"}]'
+    Must ((Read-BridgeVersion $client 'fixture') -ceq 'unconfirmed') 'Sidebar accepted a wrapped info object'
+    Expect-Failure VersionMismatch { Invoke-Dialogue @{target=$target;timer=$timer;client=$client} $q }
+    Write-Output "Version fixtures passed: $($count+1) cases per entry point"
 }
 
 function Test-HttpDiagnostic($timer,$target,$q) {
@@ -315,9 +362,7 @@ try {
             $deny.effect -ceq 'deny' -and $deny.action -ceq '*' -and $deny.resource -ceq '*') 'Legacy deny overlay changed'
         Must ((Test-BridgeKeys $script:prompt @('id','text','delivery')) -and (Test-WireString $script:prompt.text $q.text) -and
             (Test-WireString $script:prompt.id ('msg_'+$q.key)) -and (Test-WireString $script:prompt.delivery 'steer')) 'Legacy prompt changed'
-        $script:variant='version'; $script:requests.Clear()
-        Expect-Failure VersionMismatch { Invoke-Dialogue @{target=$resolved;timer=$timer} $project }
-        Must ($script:requests.Count -eq 1) 'Version mismatch reached a session request'
+        Test-BridgeVersions $timer $resolved $project
         foreach ($script:variant in 'create-directory','get-directory','create-permission') {
             $script:requests.Clear()
             $run=@{target=$resolved;timer=$timer}

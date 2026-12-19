@@ -70,7 +70,7 @@ test('only a running verified relay exposes service state; local sampling does n
   assert.equal((await local()).service,'unchecked')
   assert.equal(calls,1)
   for (const [service,label,tone] of [['ready','Ready','green'],['denied','Auth failed','red'],
-    ['version','Version mismatch','red'],['bad','Inconclusive','muted']]) {
+    ['version','Version mismatch','red'],['unconfirmed','Inconclusive','muted'],['bad','Inconclusive','muted']]) {
     sample={...ready,service}
     const result=await check(), view=presentation(result)
     assert.equal(view.service,label);assert.equal(view.tone,tone)

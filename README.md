@@ -88,13 +88,13 @@ Windows 侧 OpenCode（当前 2.4.4）加载 wsl-dialog 后，流程是：
 1. 插件改写 `subagent` 工具：为 `wsl-remote` 增加 `project` 输入字段和输出校验。找不到可用的输入 schema 时，带 `project` 的调用直接拒绝，不会退化成纯文字模式。
 2. 调用时先做本地校验：只允许 orchestrator 的原始会话发起，`description` 与任务文字的长度、字符集受限；`read-result` 只认本插件在原父会话下保存的已受理回执或可核查的未确认记录。
 3. 带 `project` 的调用先按登记文件解析目标端点，再走 OpenCode 原生的 `subagent` 权限检查（`ctx.permission.assert`，视配置可能弹出审批）。通过后启动一个独立的 pwsh 进程执行 `plugin/dispatch.ps1`，由它再次解析并交叉核对登记。
-4. dispatch 经 `connection/ConnectionHost.cs` 连本机 loopback 上的 WSL relay 访问目标发行版里的 OpenCode 2.4.3（核对 `/api/info` 版本）。默认目标是 `Ubuntu-24_04` 的 `127.0.0.1:17861`；登记的项目可以使用其他已配置的 relay 端口。
+4. dispatch 经 `connection/ConnectionHost.cs` 连本机 loopback 上的 WSL relay 访问目标发行版里的 OpenCode。`/api/info` 的 `version` 必须是稳定版 `2.x.y` 字符串，可带合法的 SemVer `+构建元数据`，不接受预发布版、前后空白或其他大版本。版本通过不替代身份、权限、协议和回执检查。默认目标是 `Ubuntu-24_04` 的 `127.0.0.1:17861`；登记的项目可以使用其他已配置的 relay 端口。
 5. 创建远端会话并核对创建响应中的目录，投递任务前再取一次会话核对目录，两次都与登记一致才发送任务，否则报 `ProfileMismatch` 或不发任务。项目会话沿用后端原生工具权限，不带额外放行。
 6. Windows 侧不等待任务完成。受理成功后登记回执，由后台 watch 定期回查，把权限等待、完成或跟踪停止作为通知发回原父会话。本地管道失败只说明结果未知，不会推断远端已取消。
 
 路由或会话档案不符在发送前即失败，任务不会投递；任务已投递之后出现的失败则结果未知，按对应状态处理。
 
-wsl-sidebar 单独监控默认端点：侧栏显示 `Ubuntu-24_04` 的系统状态和 relay 端口，不参与派单。用户启用监控后，同一安装在同一服务进程内每 60 秒最多启动一次服务检查。命中缓存时按剩余限流时间调度；旧响应没有 `retryAfterMs` 时仍等待一分钟。`ready` 表示 `/api/info` 确认版本为 2.4.3，证据有效期 120 秒。relay 代际变化后需重新启用。
+wsl-sidebar 单独监控默认端点：侧栏显示 `Ubuntu-24_04` 的系统状态和 relay 端口，不参与派单。用户启用监控后，同一安装在同一服务进程内每 60 秒最多启动一次服务检查。命中缓存时按剩余限流时间调度；旧响应没有 `retryAfterMs` 时仍等待一分钟。`ready` 表示 `/api/info` 版本符合上述稳定版 `2.x.y` 规则，证据有效期 120 秒。relay 代际变化后需重新启用。
 
 ## 环境与离线验证
 

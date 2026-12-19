@@ -17,7 +17,7 @@ function Read-BridgeVersion($bridge,[string]$expected) {
         $body=$response.Content.ReadAsStringAsync($timer.Token).GetAwaiter().GetResult()
         $info=ConvertFrom-Json -InputObject $body -AsHashtable -NoEnumerate -Depth 12 -DateKind String
         if ($info -isnot [Collections.IDictionary] -or $info['version'] -isnot [string]) {return 'unconfirmed'}
-        if ([string]::Equals($info['version'],'2.4.3',[StringComparison]::Ordinal)) {return 'ready'}
+        if ($info['version'] -cmatch '\A2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z') {return 'ready'}
         return 'version'
     } catch {
         # A different relay could appear briefly and disappear before the final

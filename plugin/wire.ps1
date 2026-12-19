@@ -32,7 +32,7 @@ function Invoke-BridgeHttp($run, $method, $path, $body) {
                 throw 'TransportError'
             }
             $str = $response.Content.ReadAsStringAsync($run.timer.Token).GetAwaiter().GetResult()
-            return ConvertFrom-Json -InputObject $str -AsHashtable -Depth 64 -DateKind String -ErrorAction Stop
+            return ConvertFrom-Json -InputObject $str -AsHashtable -NoEnumerate:($path -ceq '/api/info') -Depth 64 -DateKind String -ErrorAction Stop
         } finally { $response.Dispose() }
     } finally { $request.Dispose() }
 }
@@ -81,7 +81,9 @@ function Confirm-Profile($s, $id, $title, $target, [switch]$AfterSend) {
 function Invoke-Dialogue($run, $q) {
     $id = 'ses_' + $q.key; $mid = 'msg_' + $q.key; $title = $q.title
     $base = "/api/session/$id"
-    if (!(Test-WireString (Invoke-BridgeHttp $run GET '/api/info').version '2.4.3')) { throw 'VersionMismatch' }
+    $info=Invoke-BridgeHttp $run GET '/api/info'
+    if ($info -isnot [Collections.IDictionary] -or $info['version'] -isnot [string] -or
+        $info['version'] -cnotmatch '\A2\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z') { throw 'VersionMismatch' }
     if (Test-WireString $q.mode 'read') {
         $run.accepted=$true # private pipe, validated by same-parent Windows bridge before spawn
         return Read-DialogueResult $run $q

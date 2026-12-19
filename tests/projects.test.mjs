@@ -319,7 +319,7 @@ test('new project diagnostics are static and do not assert non-delivery when dis
   let status
   const m=await setup({respond:(_,frame)=>({...frame,status,text:directory})}); t.after(m.close)
   for (const [value,hint] of Object.entries({ProjectOffline:/not sent.*relay/,ProjectCredentialUnavailable:/not sent.*enrollment/,
-    ProjectUnauthorized:/not sent.*HTTP 401/,ProjectForbidden:/not sent.*HTTP 403/,VersionMismatch:/not sent.*2\.4\.3/,
+    ProjectUnauthorized:/not sent.*HTTP 401/,ProjectForbidden:/not sent.*HTTP 403/,VersionMismatch:/not sent.*stable OpenCode 2\.x\.y/,
     ProfileMismatch:/not sent.*project profile/,DispatchUnconfirmed:/acceptance is unknown; do not resend/})) {
     status=value
     const reply=await m.invoke({...task,project:'demo'},{id:value})
