@@ -30,7 +30,13 @@ function notice(r, kind, text) {
 export function watcher(ctx, read, time=clock) {
   const controller=new AbortController(), {signal}=controller
   const receipts=new Map(), jobs=new Set()
-  let timer, busy=0
+  let timer, busy=0, outstanding=0
+  // Count abandoned SDK calls until they actually settle, even across batches.
+  async function sdk(start) {
+    if (outstanding>=limits.watches) throw Error('SDK call limit')
+    outstanding++
+    try { return await start() } finally { outstanding-- }
+  }
   function schedule() {
     if (!signal.aborted && jobs.size && timer===undefined) timer=time.later(tick,limits.tick)
   }
@@ -72,26 +78,40 @@ export function watcher(ctx, read, time=clock) {
     }
     const n=j.outbox
     const state=n.description==='WSL bridge · project tracking stopped' ? 'project tracking stopped; ' : ''
+    const deadline=new AbortController(), gate=AbortSignal.any([live,deadline.signal])
+    const timeout=time.later(()=>deadline.abort(),15000)
+    let interrupt
+    const cancelled=new Promise((_,reject)=>{
+      interrupt=()=>reject(gate.reason)
+      gate.addEventListener('abort',interrupt,{once:true})
+    })
     try {
-      const gate=AbortSignal.any([live,AbortSignal.timeout(15000)])
-      const parent=await ctx.session.get({sessionID:r.parent},{signal:gate})
+      const parent=await Promise.race([sdk(()=>ctx.session.get({sessionID:r.parent},{signal:gate})),cancelled])
+      gate.throwIfAborted()
       if (!current()) return
       if (!original(parent,r.parent) || parent.time?.archived!=null) return stop(j,state+'parent unavailable; notice not sent')
+      const ack=await Promise.race([sdk(()=>ctx.session.synthetic(n,{signal:gate})),cancelled])
       gate.throwIfAborted()
-      const ack=await ctx.session.synthetic(n,{signal:gate})
       if (!current()) return
       if (ack?.id!==n.id || ack.sessionID!==n.sessionID || ack.type!=='synthetic' ||
           ack.payload?.text!==n.text || ack.payload.description!==n.description) throw Error('unconfirmed local admission')
       if (n.description!=='WSL bridge · pending') return stop(j,state+(parent.revert?'notice admitted (parent revert staged)':'notice admitted'))
     } catch {
-      if (!current() || ++j.attempts<limits.attempts) return // retain exact notice + id, never send a WSL prompt
+      if (!current()) return
+      // A timed-out synthetic may still be admitted. Never overlap it with a retry.
+      if (!deadline.signal.aborted && ++j.attempts<limits.attempts) return
       if (n.description!=='WSL bridge · pending') return stop(j,state+'notice unconfirmed; use manual read')
+    } finally {
+      time.cancel(timeout); gate.removeEventListener('abort',interrupt)
     }
     j.outbox=undefined; j.attempts=0 // no second pending notice; continue to the terminal result
   }
   return {
     signal,
-    get:id=>receipts.get(id),
+    get(id) {
+      const r=receipts.get(id)
+      return r && time.now()<r.expiresAt ? r : undefined
+    },
     reserve(id) {
       if (signal.aborted || receipts.has(id)) throw Error('WSL dispatch already attempted or unavailable; do not resend')
       if (receipts.size>=limits.receipts) throw Error('WSL receipt capacity reached; no dispatch attempted')

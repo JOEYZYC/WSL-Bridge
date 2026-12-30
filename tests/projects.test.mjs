@@ -27,11 +27,11 @@ function watchClock() {
     }}
 }
 
-async function setup({supported=true,resolve,respond,clock=time}={}) {
+async function setup({supported=true,resolve,respond,clock=time,native=async input=>({native:input})}={}) {
   const frames=[], approvals=[], notices=[]
   let hook, current=project
   const fields=Object.fromEntries(inputFields.map(key=>[key,field]))
-  const tool={input:supported?struct(fields):{fields:{...fields,unexpected:field}},description:'baseline',execute:async input=>({native:input})}
+  const tool={input:supported?struct(fields):{fields:{...fields,unexpected:field}},description:'baseline',execute:native}
   const ctx={tool:{hook:async (_,fn)=>{hook=fn},transform:async fn=>fn({update:(name,fn)=>{assert.equal(name,'subagent');fn(tool)}})},
     session:{get:async ({sessionID})=>({id:sessionID,agent:'orchestrator'}),synthetic:async n=>{
       notices.push(n); return {id:n.id,sessionID:n.sessionID,type:'synthetic',payload:{text:n.text,description:n.description}}
@@ -52,6 +52,62 @@ async function setup({supported=true,resolve,respond,clock=time}={}) {
 }
 
 const lookup=sessionID=>({...task,description:'Verify original',sessionID,prompt:'read-result'})
+
+test('transformed validator accepts native passthrough and remote results, rejects mixed shapes',async t=>{
+  const result={output:{sessionID:'ses_native',status:'running',output:'started'},content:'started'}
+  const m=await setup({native:async ()=>result});t.after(m.close)
+  const {validate}=m.tool.output['~standard']
+  assert.equal(await m.invoke({agent:'explorer',prompt:'text'}),result)
+  assert.equal(m.approvals.length,0);assert.equal(m.frames.length,0)
+  const remote=(await m.invoke(task)).output
+  for (const value of [result.output,remote]) assert.equal(validate(value).value,value)
+  for (const value of [{...remote,sessionID:parent},{...remote,remoteSessionID:'bad'},{...result.output,status:'Submitted'},null])
+    assert.ok(validate(value).issues.length)
+})
+
+for (const stage of ['parent','synthetic']) test(`two stalled ${stage} calls release workers without duplicate or late notices`,async t=>{
+  const clock=watchClock(), gate=Promise.withResolvers(), signals=[], sent=[]
+  async function pause(where,id,signal) {
+    if (stage===where && id!=='third') {signals.push(signal);await gate.promise}
+  }
+  const ctx={session:{
+    async get({sessionID:id},{signal}) {await pause('parent',id,signal);return {id,agent:'orchestrator'}},
+    async synthetic(n,{signal}) {sent.push(n.sessionID);await pause('synthetic',n.sessionID,signal);return {...n,type:'synthetic',payload:n}},
+  }}
+  const w=watcher(ctx,async ()=>({status:'Succeeded',output:'done'}),clock);t.after(w.close)
+  const receipts=['first','second','third'].map((parent,i)=>{
+    const key=String(i).repeat(64), r=Object.assign(w.reserve('ses_'+key),{key,parent,accepted:true})
+    w.start(r);return r
+  })
+  await clock.tick(limits.first);await clock.tick(limits.tick);await clock.tick(limits.tick)
+  assert.equal(signals.length,2);assert.equal(receipts[2].state,'watch scheduled')
+  await clock.tick(15000);await clock.tick(limits.tick)
+  assert.ok(signals.every(s=>s.aborted));assert.equal(receipts[2].state,'notice admitted')
+  gate.resolve();await clock.tick(30000)
+  assert.deepEqual(sent,stage==='parent'?['third']:['first','second','third'])
+  for (const r of receipts.slice(0,2)) assert.match(r.state,/unconfirmed/)
+  assert.equal(clock.pending(),3)
+})
+
+for (const stage of ['resolve','send']) test(`manual read expires during ${stage} even with same-ID replacement`,async t=>{
+  const clock=watchClock(), gate=Promise.withResolvers(), entered=Promise.withResolvers()
+  let block=false
+  async function pause(where) {
+    if (block && stage===where) {block=false;entered.resolve();await gate.promise}
+  }
+  const m=await setup({clock,resolve:async ()=>{await pause('resolve');return project},respond:async (q,f)=>{
+    if (!q.mode) return f
+    await pause('send');return {...f,status:'Succeeded',text:'stale'}
+  }});t.after(m.close)
+  const input={...task,project:'demo'}, id=(await m.invoke(input)).output.remoteSessionID
+  block=true
+  const late=m.invoke(lookup(id));await entered.promise
+  await clock.tick(limits.receiptTTL)
+  assert.equal((await m.invoke(input)).output.remoteSessionID,id)
+  gate.resolve();await assert.rejects(late,/not permitted/)
+  assert.equal(m.frames.filter(q=>q.mode).length,stage==='resolve'?0:1)
+  assert.equal((await m.invoke(lookup(id))).output.status,'Succeeded')
+})
 
 for (const stage of ['parent','read','synthetic']) test(`receipt expiry during ${stage} cancels watch even if ID is reused`,async t=>{
   const clock=watchClock(), gate=Promise.withResolvers(), key='a'.repeat(64), id='ses_'+key
@@ -317,7 +373,7 @@ test('second project on the same endpoint sends its own Windows-mounted cwd and 
 
 test('new project diagnostics are static and do not assert non-delivery when dispatch is uncertain',async t=>{
   let status
-  const m=await setup({respond:(_,frame)=>({...frame,status,text:directory})}); t.after(m.close)
+  const m=await setup({respond:(_,frame)=>({...frame,status,accepted:false,text:directory})}); t.after(m.close)
   for (const [value,hint] of Object.entries({ProjectOffline:/not sent.*relay/,ProjectCredentialUnavailable:/not sent.*enrollment/,
     ProjectUnauthorized:/not sent.*HTTP 401/,ProjectForbidden:/not sent.*HTTP 403/,VersionMismatch:/not sent.*stable OpenCode 2\.x\.y/,
     ProfileMismatch:/not sent.*project profile/,DispatchUnconfirmed:/acceptance is unknown; do not resend/})) {
@@ -327,6 +383,17 @@ test('new project diagnostics are static and do not assert non-delivery when dis
     assert.match(reply.content,hint)
     assert.ok(!reply.content.includes(directory))
     assert.ok(!reply.content.includes('watch scheduled'))
+  }
+})
+
+test('contradictory project diagnostics preserve original context for verification',async t=>{
+  for (const accepted of [true,undefined,'false']) {
+    const m=await setup({respond:(q,f)=>q.mode?{...f,verified:true,status:'Running'}:{...f,status:'ProjectUnauthorized',accepted}});t.after(m.close)
+    const reply=await m.invoke({...task,project:'demo'})
+    assert.equal(reply.output.status,'DispatchUnconfirmed');assert.doesNotMatch(reply.content,/not sent/)
+    assert.equal((await m.invoke(lookup(reply.output.remoteSessionID))).output.status,'Running')
+    assert.equal(m.frames[1].mode,'verify');assert.equal(m.frames[1].text,m.frames[0].text)
+    assert.deepEqual(m.frames[1].target,project)
   }
 })
 

@@ -86,7 +86,7 @@ export async function install(ctx, send, time, resolveProject=projectTarget) {
   const read = async (r,signal) => {
     if (r.target.id && !sameTarget(r.target,await project(r.target.id,signal)))
       return {status:signal.aborted?'Aborted':'ProjectUnavailable',remoteSessionID:'ses_'+r.key}
-    if (!r.accepted && (signal.aborted || watches.get('ses_'+r.key)!==r)) return
+    if (signal.aborted || watches.get('ses_'+r.key)!==r) return
     return send(readFrame(r),signal)
   }
   const watches=watcher(ctx,async (r,signal)=>finish(await read(r,signal),r.key).output,time)
@@ -193,6 +193,8 @@ export async function install(ctx, send, time, resolveProject=projectTarget) {
         if (watches.get(input.sessionID)!==receipt) fail()
         if (!receipt.accepted) return verify(receipt,active)
         const frame=await read(receipt,active)
+        if (watches.get(input.sessionID)!==receipt) fail()
+        if (active.aborted) return finish({status:'Aborted'},key)
         const reply=receipt.target.id ? finishProject(frame,key,true) : finish(frame,key)
         // Keep the length-delimited remote body intact; watch state is local metadata.
         return annotate(reply,receipt.state)
@@ -203,17 +205,16 @@ export async function install(ctx, send, time, resolveProject=projectTarget) {
       let frame
       try { frame=await send({key,text,title,...(target.id && {target})},active) } catch { /* pipe outcome unknown */ }
       const context={parent:call.sessionID,key,text,title,proof:proof(call),target}
-      if (!statuses.includes(frame?.status) || frame.status==='DispatchUnconfirmed' ||
-          (frame.remoteSessionID!==undefined && frame.remoteSessionID!==id) ||
-          (frame.status==='Submitted' && (frame.accepted!==true || frame.remoteSessionID!==id))) {
+      if (frame && notSent(frame,id)) {
+        watches.release(id,slot)
+        return target.id ? finishProject(frame,key,false) : finish(frame,key)
+      }
+      if (frame?.status==='PromptRejected' && frame.accepted===false && frame.remoteSessionID===id) return finish(frame,key)
+      if (frame?.status!=='Submitted' || frame.accepted!==true || frame.remoteSessionID!==id) {
         Object.assign(slot,context,{recoverable:true})
         return uncertain(key)
       }
-      const reply=target.id ? finishProject(frame,key,false) : finish(frame,key)
-      if (reply.output.status!=='Submitted') {
-        if (reply.output.status===frame.status && notSent(frame,id)) watches.release(id,slot)
-        return reply
-      }
+      const reply=finish(frame,key)
       Object.assign(slot,context,{accepted:true})
       const state=watches.start(slot)
       return annotate(reply,watches.signal.aborted ? 'plugin closed; receipt lost; do not resend.' : `${target.id ? `project=${target.id} · ` : ''}${state}. Same-parent read-result available until reload/24h; do not resend.`)
